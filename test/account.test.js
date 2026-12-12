@@ -153,6 +153,7 @@ test("profile and usage are private and escaped, and no email or token enters th
   assert.match(html, /1 MiB/);
   assert.match(html, /0 次/);
   assert.match(html, /LogicMap 论文工作台/);
+  assert.ok(html.includes('href="https://file.thanejoss.com/api/auth/login"'));
   assert.ok(html.includes('href="https://paper.thanejoss.com/api/auth/login"'));
   assert.match(html, /导入次数<\/span><strong>45</);
   assert.match(html, /论文篇数<\/span><strong>26</);

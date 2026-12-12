@@ -200,7 +200,7 @@ export function dashboard(user, { file, paper }, error) {
       </section>
       <section class="panel usage">
         <div class="top"><h2>文件中转站</h2>
-          <a href="https://file.thanejoss.com/" aria-label="进入文件中转站">进入 ${icon("open")}</a>
+          <a href="https://file.thanejoss.com/api/auth/login" aria-label="进入文件中转站">进入 ${icon("open")}</a>
         </div>
         ${fileUsage(file)}
       </section>
