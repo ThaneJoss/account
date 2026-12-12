@@ -1,5 +1,6 @@
-import { dashboard, entry, favicon, message } from "./views.js";
+import { dashboard, entry, favicon, message, recharge } from "./views.js";
 import { styles } from "./styles.js";
+import { keyStatus, saveKey, removeKey, reactivateKey } from "./vault.js";
 
 const SITE = "https://account.thanejoss.com";
 const LOGIN = "https://login.thanejoss.com";
@@ -50,7 +51,7 @@ function random() {
   return base64url(crypto.getRandomValues(new Uint8Array(32)));
 }
 
-async function startLogin() {
+async function startLogin(destination = "/") {
   const state = random();
   const verifier = random();
   const challenge = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
@@ -58,7 +59,8 @@ async function startLogin() {
     response_type: "code", client_id: CLIENT, redirect_uri: CALLBACK, scope: "profile usage:read",
     state, code_challenge: base64url(new Uint8Array(challenge)), code_challenge_method: "S256",
   });
-  return redirect(LOGIN + "/oauth/authorize?" + query, [cookie(FLOW, state + "." + verifier, 300)]);
+  const marker = destination === "/recharge" ? ".r" : "";
+  return redirect(LOGIN + "/oauth/authorize?" + query, [cookie(FLOW, state + "." + verifier + marker, 300)]);
 }
 
 // Only send credentials to the bound workers, and never follow redirects with them.
@@ -79,12 +81,12 @@ async function callback(request, env, params) {
   const flow = readCookie(request, FLOW);
   const state = params.get("state");
   const code = params.get("code");
-  if (!/^[\w-]{43}\.[\w-]{43}$/.test(flow) || params.getAll("state").length !== 1 ||
+  if (!/^[\w-]{43}\.[\w-]{43}(?:\.r)?$/.test(flow) || params.getAll("state").length !== 1 ||
       params.getAll("code").length !== 1 || !tokenFormat.test(code) || params.has("error") ||
       (params.has("iss") && (params.getAll("iss").length !== 1 || params.get("iss") !== LOGIN))) {
     return loginError();
   }
-  const [expectedState, verifier] = flow.split(".");
+  const [expectedState, verifier, marker] = flow.split(".");
   if (expectedState !== state) return loginError();
   try {
     const result = await postForm(env, "/oauth/token", {
@@ -98,7 +100,7 @@ async function callback(request, env, params) {
       return loginError(502);
     }
     if (!await getIdentity(env, access_token)) return loginError(401);
-    return redirect("/", [cookie(FLOW), cookie(SESSION, access_token, expires_in)]);
+    return redirect(marker === "r" ? "/recharge" : "/", [cookie(FLOW), cookie(SESSION, access_token, expires_in)]);
   } catch {
     return reply(message("暂时无法登录", "登录服务连接失败，请稍后重试。", "/login", "重新登录"),
       503, [cookie(FLOW)]);
@@ -158,9 +160,9 @@ async function logout(env, token) {
   return redirect("/", [cookie(SESSION), cookie(FLOW)]);
 }
 
-async function readName(request) {
+async function readForm(request) {
   if (request.headers.get("content-type")?.split(";")[0].trim() !== "application/x-www-form-urlencoded" ||
-      Number(request.headers.get("content-length")) > 2048 || !request.body) return "";
+      Number(request.headers.get("content-length")) > 2048 || !request.body) return null;
   const reader = request.body.getReader();
   let text = "";
   const decoder = new TextDecoder();
@@ -171,18 +173,102 @@ async function readName(request) {
     size += value.byteLength;
     if (size > 2048) {
       await reader.cancel();
-      return "";
+      return null;
     }
     text += decoder.decode(value, { stream: true });
   }
   const params = new URLSearchParams(text + decoder.decode());
+  const fields = [...params.keys()];
+  if (new Set(fields).size !== fields.length) return null;
+  return params;
+}
+
+async function readName(request) {
+  const params = await readForm(request);
+  if (!params) return "";
   const name = params.get("name")?.trim();
-  if (params.getAll("name").length !== 1 || !name || Array.from(name).length > 80 || /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(name)) return "";
+  if (!name || Array.from(name).length > 80 || /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(name)) return "";
   return name;
 }
 
 function expired() {
   return reply(entry("登录已过期，请重新登录。"), 200, [cookie(SESSION)]);
+}
+
+async function readKeyStatus(env, sub) {
+  try {
+    const { state, last4, version } = await keyStatus(env, sub);
+    if (state === "missing") return { state, last4: "", version: "" };
+    if (!["active", "exhausted", "invalid", "blocked"].includes(state) ||
+        typeof last4 !== "string" || !/^[A-Za-z0-9_-]{4}$/.test(last4) ||
+        typeof version !== "string" || !version) return null;
+    return { state, last4, version };
+  } catch {
+    return null;
+  }
+}
+
+// Bind each action to this tab's account, session and key revision. A switch of
+// account in a different tab or a concurrent update invalidates the old form.
+async function formProofs(token, sub, status) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", encoder.encode(token), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const actions = ["save"];
+  if (status.state !== "missing") actions.push("remove");
+  if (["exhausted", "blocked"].includes(status.state)) actions.push("reactivate");
+  const proofs = new Map();
+  for (const action of actions) {
+    const data = JSON.stringify(["/recharge", sub, status.state, status.version, action]);
+    const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(data));
+    proofs.set(action, base64url(new Uint8Array(signature)));
+  }
+  return proofs;
+}
+
+function rechargeError(text, status) {
+  return reply(message("未能更新密钥", text, "/recharge", "返回充值页"), status);
+}
+
+async function manageKey(request, env) {
+  const token = readCookie(request, SESSION);
+  const user = await getIdentity(env, token);
+  if (!user) {
+    if (request.method === "GET") return startLogin("/recharge");
+    return rechargeError("登录已过期，请重新登录后再操作。", 401);
+  }
+  const status = await readKeyStatus(env, user.sub);
+  const proofs = status ? await formProofs(token, user.sub, status) : null;
+  if (request.method === "GET") {
+    return reply(recharge(user, status, proofs), status ? 200 : 503, [], { "referrer-policy": "same-origin" });
+  }
+  if (!status) return rechargeError("密钥服务暂时不可用，请稍后重试。", 503);
+  const params = await readForm(request);
+  const action = params?.get("action");
+  if (!params || !proofs.has(action) || proofs.get(action) !== params.get("proof")) {
+    return rechargeError("账户或密钥状态可能已变化，请刷新页面后再操作。", 409);
+  }
+  if ([...params.keys()].length !== (action === "save" ? 3 : 2)) return rechargeError("请使用页面上的表单提交。", 400);
+  try {
+    let result;
+    if (action === "save") {
+      const apiKey = params.get("apiKey")?.trim();
+      if (!apiKey || !/^sk-[A-Za-z0-9_-]{16,509}$/.test(apiKey) || apiKey.startsWith("sk-admin-")) {
+        return rechargeError("请填写完整的 OpenAI 项目 API 密钥。此处不接受管理员密钥。", 400);
+      }
+      result = await saveKey(env, user.sub, apiKey, status.version);
+    } else if (action === "remove") {
+      result = await removeKey(env, user.sub, status.version);
+    } else {
+      result = await reactivateKey(env, user.sub, status.version);
+    }
+    if (!result.ok) return rechargeError(action === "save"
+      ? "请核对密钥状态。如需替换，请使用一把不同的密钥。"
+      : "密钥状态已变化，请刷新页面后再操作。", 409);
+    return redirect("/recharge");
+  } catch {
+    // Never reflect exceptions, submitted fields or the upstream response.
+    return rechargeError("密钥服务暂时不可用，请稍后检查状态。", 503);
+  }
 }
 
 async function overview(request, env, token, edit) {
@@ -206,17 +292,25 @@ async function overview(request, env, token, edit) {
       error = typeof rejected?.error === "string" ? rejected.error : "无法更新昵称，请重试。";
     }
   }
-  const [file, paper] = user.scope.split(" ").includes("usage:read") ? await Promise.all([
-    getUsage(env.FILE, "https://file.thanejoss.com/api/auth/usage", token, fileSummary),
-    getUsage(env.LOGICMAP, "https://paper.thanejoss.com/api/auth/usage", token, paperSummary),
-  ]) : [null, null];
-  return reply(dashboard(user, { file, paper }, error), error ? 400 : 200, [], { "referrer-policy": "same-origin" });
+  const usageAllowed = user.scope.split(" ").includes("usage:read");
+  const [file, paper, api] = await Promise.all([
+    usageAllowed ? getUsage(env.FILE, "https://file.thanejoss.com/api/auth/usage", token, fileSummary) : null,
+    usageAllowed ? getUsage(env.LOGICMAP, "https://paper.thanejoss.com/api/auth/usage", token, paperSummary) : null,
+    readKeyStatus(env, user.sub),
+  ]);
+  return reply(dashboard(user, { file, paper, api }, error), error ? 400 : 200, [], { "referrer-policy": "same-origin" });
 }
 
 async function handle(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
   if (url.origin !== SITE) return reply(null, 404);
+  if (path === "/recharge") {
+    if (url.search) return reply(null, 400);
+    if (request.method !== "GET" && request.method !== "POST") return reply(null, 405, [], { allow: "GET, POST" });
+    if (request.method === "POST" && request.headers.get("origin") !== SITE) return reply(null, 403);
+    return manageKey(request, env);
+  }
   if (request.method === "GET") {
     if (path === "/health") return reply('{"ok":true}', 200, [], { "content-type": "application/json" });
     if (path === "/styles.css") return reply(styles, 200, [], { "content-type": "text/css; charset=utf-8" });

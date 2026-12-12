@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.js";
 
 const site = "https://account.thanejoss.com";
@@ -29,7 +31,7 @@ const paper = {
   title: "Sensitive document title", author: "Private author",
 };
 
-function harness(overrides = {}) {
+function harness(overrides = {}, bindings = {}) {
   const calls = [];
   function binding(handlers) {
     return { fetch: async (url, init) => {
@@ -40,6 +42,7 @@ function harness(overrides = {}) {
     } };
   }
   const env = {
+    ...bindings,
     LOGIN: binding({
       [issuer + "/oauth/token"]: () => Response.json({access_token:token,token_type:"Bearer",expires_in:1200}),
       [issuer + "/oauth/userinfo"]: () => Response.json(user),
@@ -57,7 +60,7 @@ function harness(overrides = {}) {
       method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" }, body,
     });
   }
-  return {send,post,calls};
+  return {send,post,calls,env};
 }
 
 async function login(send) {
@@ -248,4 +251,152 @@ test("logout revokes the SSO session, clears local cookies, and reports a revoke
   const failed = await offline.post("/logout","");
   assert.equal(failed.status, 503);
   assert.match(await failed.text(), /未能退出登录/);
+});
+
+const rechargePath = "/recharge";
+const mockKey = "sk-proj-" + "test".repeat(12) + "XY90";
+const nextKey = "sk-" + "mock".repeat(12) + "ZZ99";
+
+function keyHarness(t, overrides) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(readFileSync(new URL("../migrations/0001_openai_keys.sql", import.meta.url), "utf8"));
+  const bindings = {
+    KEY_ENCRYPTION_SECRET: randomBytes(32).toString("hex"),
+    VAULT: { prepare: sql => ({ bind: (...params) => ({ first: () => db.prepare(sql).get(...params) }) }) },
+  };
+  const { send, post, calls, env } = harness(overrides, bindings);
+  return {
+    bindings: env, send, post, calls,
+    read: async () => (await send(rechargePath, session)).text(),
+    row: () => db.prepare("SELECT * FROM openai_keys").get(),
+    change: state => db.prepare("UPDATE openai_keys SET state = ?").run(state),
+  };
+}
+
+function fields(html, action, apiKey) {
+  const pattern = new RegExp('name="action" value="' + action + '">\\s*<input type="hidden" name="proof" value="([\\w-]{43})">');
+  const proof = html.match(pattern)?.[1];
+  assert.ok(proof, "Expected form action " + action);
+  const data = new URLSearchParams({ action, proof });
+  if (apiKey !== undefined) data.set("apiKey", apiKey);
+  return data.toString();
+}
+
+test("recharge login returns only to the fixed path, never a caller-supplied URL", async () => {
+  const {send} = harness();
+  const start = await send(rechargePath);
+  assert.equal(start.status, 303);
+  const query = new URL(start.headers.get("location")).searchParams;
+  const cookie = start.headers.get("set-cookie").split(";")[0];
+  const state = query.get("state");
+  const callback = "/oauth/callback?code=" + code + "&state=" + state + "&returnTo=https://other.test/";
+  const result = await send(callback, cookie);
+  assert.equal(result.headers.get("location"), rechargePath);
+  assert.equal((await send(callback, cookie + ".other")).status, 400);
+  assert.equal((await send("/recharge?returnTo=https://other.test/")).status, 400);
+  const flow = await login(send);
+  assert.equal((await send(flow.path + "&returnTo=https://other.test/", flow.cookie)).headers.get("location"), "/");
+});
+
+test("recharge forms encrypt, replace and remove a single key, and show only the suffix", async t => {
+  const {row, read, send, post, calls} = keyHarness(t);
+  const initial = await read();
+  assert.match(initial, /data-state="missing"/);
+  assert.match(initial, /保存密钥不会购买额度/);
+  assert.match(initial, /type="password" name="apiKey"/);
+  assert.doesNotMatch(initial, /<script|value="remove"|value="reactivate"/);
+  const submitted = fields(initial, "save", " " + mockKey + " ");
+  const response = await post(rechargePath, submitted);
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get("location"), rechargePath);
+  assert.equal(response.headers.get("set-cookie"), null);
+  const first = row();
+  assert.equal(first.user_id, user.sub);
+  assert.equal(first.state, "active");
+  assert.equal(first.last4, "XY90");
+  assert.ok(!JSON.stringify(first).includes(mockKey));
+  const saved = await read();
+  const overview = await (await send("/", session)).text();
+  assert.ok(overview.includes('href="/recharge"'));
+  for (const html of [saved, overview]) {
+    assert.match(html, /data-state="active"/);
+    assert.match(html, /•••• XY90/);
+    for (const secret of [mockKey, token, first.ciphertext, first.iv, first.version]) assert.ok(!html.includes(secret));
+  }
+  assert.equal((await post(rechargePath, submitted)).status, 409);
+  assert.equal((await post(rechargePath, fields(saved, "save", nextKey))).status, 303);
+  assert.equal(row().last4, "ZZ99");
+  assert.equal((await post(rechargePath, fields(saved, "remove"))).status, 409);
+  assert.equal((await post(rechargePath, fields(await read(), "remove"))).status, 303);
+  assert.equal(row(), undefined);
+  assert.equal((await post(rechargePath, fields(saved, "save", mockKey))).status, 409);
+  assert.equal(row(), undefined);
+  assert.ok(!JSON.stringify(calls).includes(mockKey));
+});
+
+test("quota and access failures stay paused unless explicitly reactivated, invalid keys require replacement", async t => {
+  const {row, read, post, change} = keyHarness(t);
+  await post(rechargePath, fields(await read(), "save", mockKey));
+  for (const state of ["exhausted", "blocked", "invalid"]) {
+    change(state);
+    const page = await read();
+    assert.ok(page.includes('data-state="' + state + '"'));
+    const result = await post(rechargePath, fields(page, "save", mockKey));
+    assert.equal(result.status, 409);
+    assert.ok(!(await result.text()).includes(mockKey));
+    assert.equal(row().state, state);
+    if (state === "invalid") {
+      assert.doesNotMatch(page, /value="reactivate"/);
+      assert.equal((await post(rechargePath, fields(page, "remove").replace("remove", "reactivate"))).status, 409);
+      assert.equal(row().state, state);
+    } else {
+      const form = fields(page, "reactivate");
+      assert.equal((await post(rechargePath, form)).status, 303);
+      assert.equal(row().state, "active");
+      assert.equal((await post(rechargePath, form)).status, 409);
+    }
+  }
+});
+
+test("recharge requires a same-origin form and proof bound to account, session, version and action", async t => {
+  let sub = user.sub;
+  const {row, read, send, post} = keyHarness(t, {
+    [issuer + "/oauth/userinfo"]: () => Response.json({...user, sub}),
+  });
+  const form = fields(await read(), "save", mockKey);
+  assert.equal((await post(rechargePath, form, "https://paper.thanejoss.com")).status, 403);
+  assert.equal((await post(rechargePath, form, "")).status, 403);
+  const init = { method:"POST", headers:{origin:site, "content-type":"application/x-www-form-urlencoded"}, body:form };
+  assert.equal((await send(rechargePath, "", init)).status, 401);
+  assert.equal((await send(rechargePath, session.replace(token, code), init)).status, 409);
+  assert.equal((await post(rechargePath, form + "&action=save")).status, 409);
+  assert.equal((await post(rechargePath, form.replace("action=save","action=remove"))).status, 409);
+  assert.equal((await post(rechargePath + "?action=save", form)).status, 400);
+  assert.equal((await post(rechargePath, form + "x".repeat(2100))).status, 409);
+  sub = "another-user";
+  assert.equal((await post(rechargePath, form)).status, 409);
+  assert.equal(row(), undefined);
+});
+
+test("bad key formats, missing database and encryption failures never echo submitted data", async t => {
+  const {bindings, read, send, post, row} = keyHarness(t);
+  const page = await read();
+  for (const bad of ["sk-short", "sk-admin-" + "z".repeat(20), mockKey + "@", "sk-" + "z".repeat(510)]) {
+    const response = await post(rechargePath, fields(page, "save", bad));
+    assert.equal(response.status, 400);
+    assert.ok(!(await response.text()).includes(bad));
+  }
+  bindings.KEY_ENCRYPTION_SECRET = "";
+  const failure = await post(rechargePath, fields(page, "save", mockKey));
+  assert.equal(failure.status, 503);
+  assert.ok(!(await failure.text()).includes(mockKey));
+  assert.equal(row(), undefined);
+  delete bindings.VAULT;
+  const overview = await send("/", session);
+  assert.equal(overview.status, 200);
+  assert.match(await overview.text(), /data-state="offline"[\s\S]*分析批次/);
+  const offline = await send(rechargePath, session);
+  assert.equal(offline.status, 503);
+  assert.doesNotMatch(await offline.text(), /name="apiKey"/);
 });

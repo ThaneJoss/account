@@ -185,10 +185,85 @@ function fileUsage(usage) {
     </table>`;
 }
 
-export function dashboard(user, { file, paper }, error) {
+const apiStates = {
+  missing: ["未设置", "保存一把项目密钥后，LogicMap 会默认用它分析论文。"],
+  active: ["已启用", "LogicMap 默认使用这把密钥。保存时不会向 OpenAI 发起测试请求。"],
+  exhausted: ["额度已用尽", "已暂停使用这把密钥，不会自动重试。请先到 OpenAI 补充额度，再手动重新启用，或换用其他密钥。"],
+  blocked: ["访问受限", "使用已暂停。请先检查 OpenAI 项目权限和访问限制，问题解决后再手动重新启用。"],
+  invalid: ["密钥无效", "已暂停使用这把密钥。请在 OpenAI 创建新的项目密钥并替换。"],
+  offline: ["暂时不可用", "无法读取密钥状态，请稍后刷新页面。"],
+};
+
+function apiBadge(api) {
+  const state = api?.state ?? "offline";
+  return `<span class="api-state" data-state="${state}">${apiStates[state][0]}</span>${
+    api?.last4 ? `<span class="suffix">•••• ${escape(api.last4)}</span>` : ""}`;
+}
+
+function keyControls(api, proofs) {
+  if (!api) return '<a class="add" href="/recharge">刷新状态</a>';
+  const fields = action => `<input type="hidden" name="action" value="${action}">
+    <input type="hidden" name="proof" value="${proofs.get(action)}">`;
+  const exists = api.state !== "missing";
+  return `${proofs.has("reactivate") ? `
+    <form method="post" action="/recharge">
+      ${fields("reactivate")}
+      <button class="add">${icon("refresh")}${api.state === "exhausted" ? "额度已补充，重新启用" : "限制已解除，重新启用"}</button>
+    </form>` : ""}
+    <form method="post" action="/recharge" class="secret" autocomplete="off">
+      ${fields("save")}
+      <label for="apiKey">${exists ? "新的 OpenAI API 密钥" : "OpenAI API 密钥"}</label>
+      <input type="password" name="apiKey" id="apiKey" placeholder="sk-…" required maxlength="512"
+        autocapitalize="none" autocomplete="off" spellcheck="false" aria-describedby="secret-note">
+      <small id="secret-note">密钥会加密保存，页面只显示末 4 位。${exists ? "替换后，原密钥将从账户中移除。" : ""}</small>
+      <button class="primary">${icon("secure")}${exists ? "替换并启用" : "保存并启用"}</button>
+    </form>
+    ${exists ? `<details class="remove">
+      <summary>删除密钥</summary>
+      <p>删除后，LogicMap 无法继续使用这把密钥。若需彻底吊销，请前往 OpenAI 管理密钥。</p>
+      <form method="post" action="/recharge">${fields("remove")}<button>确认删除</button></form>
+    </details>` : ""}`;
+}
+
+export function recharge(user, api, proofs) {
+  const state = api?.state ?? "offline";
+  return layout("充值", `<div class="charge-page">
+    <div class="heading">
+      <h1>充值</h1>
+      <a href="/">返回账户总览 ${icon("arrow")}</a>
+    </div>
+    <div class="charge-grid">
+      <section class="panel">
+        <h2>LogicMap 默认密钥</h2>
+        <p class="owner">当前账户 · <bdi>${escape(user.name)}</bdi></p>
+        <div class="key-status">${apiBadge(api)}</div>
+        <p>${apiStates[state][1]}</p>
+        <p class="hint">保存密钥不会购买额度。API 费用由你的 OpenAI 项目承担。</p>
+        ${keyControls(api, proofs)}
+      </section>
+      <section class="panel billing">
+        <h2>OpenAI 官方入口</h2>
+        <p>请使用专为 LogicMap 创建的项目密钥。如需充值，请前往 OpenAI 官方账单页面。</p>
+        <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">创建或管理密钥 ${icon("open")}</a>
+        <a href="https://platform.openai.com/settings/organization/billing/overview" target="_blank" rel="noopener noreferrer">账单与充值 ${icon("open")}</a>
+        <a href="https://platform.openai.com/usage" target="_blank" rel="noopener noreferrer">查看 API 用量 ${icon("open")}</a>
+      </section>
+    </div>
+  </div>`, true);
+}
+
+export function dashboard(user, { file, paper, api }, error) {
   return layout("账户总览", `<div class="heading">
     <h1>账户总览</h1><a href="/" class="refresh">${icon("refresh")} 刷新</a>
   </div>
+  <section class="panel balance">
+    <div>
+      <h2>OpenAI API</h2>
+      <div class="key-status">${apiBadge(api)}</div>
+      <small>LogicMap 默认密钥</small>
+    </div>
+    <a href="/recharge" class="primary">${icon("plus")}充值</a>
+  </section>
   <div class="grid">
     <div class="column">${profile(user, error)}${keys(user.passkeys)}</div>
     <div class="column services">
