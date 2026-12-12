@@ -1,0 +1,204 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import worker from "../src/index.js";
+
+const site = "https://account.thanejoss.com";
+const issuer = "https://login.thanejoss.com";
+const token = "t".repeat(43);
+const code = "a".repeat(43);
+const session = "__Host-account_session=" + token;
+const user = {
+  sub: "my-id", name: '爱丽丝"><script>alert(0)</script>', client_id: "account",
+  scope: "profile usage:read", created_at: "2026-09-01T12:00:00Z",
+  email: "internal@example.test",
+  passkeys: [{ name: "<script>bad()</script>", created_at: "2026-10-16T00:00:00Z", backed_up: true }],
+};
+const usage = {
+  period: { start: "2026-12-01T00:00:00Z", end: "2026-12-15T12:00:00Z" },
+  totals: { bytes: 2048, requests: 10 },
+  summary: [
+    { service: "r2", unit: "bytes", usage: 2048, quota: 1048576 },
+    { service: "durable", unit: "requests", usage: 10, quota: 0 },
+  ],
+};
+
+function harness(overrides = {}) {
+  const calls = [];
+  function binding(handlers) {
+    return { fetch: async (url, init) => {
+      calls.push({ url, ...init });
+      const fn = overrides[url] || handlers[url];
+      if (!fn) throw new Error("Unexpected endpoint");
+      return fn();
+    } };
+  }
+  const env = {
+    LOGIN: binding({
+      [issuer + "/oauth/token"]: () => Response.json({access_token:token,token_type:"Bearer",expires_in:1200}),
+      [issuer + "/oauth/userinfo"]: () => Response.json(user),
+      [issuer + "/oauth/profile"]: () => Response.json({name:"Bob"}),
+      [issuer + "/oauth/revoke"]: () => new Response(null),
+    }),
+    FILE: binding({"https://file.thanejoss.com/api/auth/usage": () => Response.json(usage)}),
+  };
+  function send(path, cookie = "", init = {}) {
+    return worker.fetch(new Request(site + path, { ...init, headers: {cookie, ...init.headers} }), env);
+  }
+  function post(path, body, origin = site) {
+    return send(path, session, {
+      method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" }, body,
+    });
+  }
+  return {send,post,calls};
+}
+
+async function login(send) {
+  const result = await send("/login");
+  assert.equal(result.status, 303);
+  const location = new URL(result.headers.get("location"));
+  const q = location.searchParams;
+  const cookie = result.headers.get("set-cookie");
+  assert.match(cookie, /^__Host-account_flow=[\w-]{43}\.[\w-]{43}; Max-Age=300; Path=\/; Secure; HttpOnly; SameSite=Lax$/);
+  assert.equal(location.origin + location.pathname, issuer + "/oauth/authorize");
+  assert.equal(q.get("client_id"), "account");
+  assert.equal(q.get("response_type"), "code");
+  assert.equal(q.get("scope"), "profile usage:read");
+  assert.equal(q.get("redirect_uri"), site + "/oauth/callback");
+  assert.equal(q.get("code_challenge_method"), "S256");
+  const verifier = cookie.split(".")[1].split(";")[0];
+  assert.ok(!location.href.includes(verifier));
+  assert.equal(q.get("code_challenge"), createHash("sha256").update(verifier).digest("base64url"));
+  const state = q.get("state");
+  return {cookie:cookie.split(";")[0], state, verifier, path:"/oauth/callback?code=" + code + "&state=" + state};
+}
+
+test("guest entry, health, and canonical origin", async () => {
+  const {send,calls} = harness();
+  const res = await send("/");
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /href="\/login"/);
+  assert.deepEqual(await (await send("/health")).json(), {ok:true});
+  assert.equal((await worker.fetch(new Request("https://other.test/login"), {})).status, 404);
+  assert.equal(calls.length, 0);
+});
+
+test("login sends an S256 challenge, exchanges only through LOGIN and sets a host-only cookie", async () => {
+  const {send,calls} = harness();
+  const flow = await login(send);
+  assert.notEqual(flow.state, (await login(send)).state);
+  const res = await send(flow.path, flow.cookie);
+  assert.equal(res.status, 303);
+  assert.equal(res.headers.get("location"), "/");
+  assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+  const [clear, set] = res.headers.getSetCookie();
+  assert.match(clear, /^__Host-account_flow=; Max-Age=0/);
+  assert.equal(set, session + "; Max-Age=1200; Path=/; Secure; HttpOnly; SameSite=Lax");
+  assert.deepEqual(calls.map(c => c.url), [issuer + "/oauth/token", issuer + "/oauth/userinfo"]);
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].redirect, "manual");
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(calls[0].body)), {
+    grant_type:"authorization_code", code, client_id:"account", redirect_uri:site + "/oauth/callback",
+    code_verifier:flow.verifier,
+  });
+});
+
+test("callback rejects missing flow, mismatched state, duplicate parameters and foreign issuer", async () => {
+  const {send,calls} = harness();
+  const flow = await login(send);
+  for (const suffix of ["x", "&error=blocked", "&state=" + flow.state, "&code=abc", "&iss=https://other.test"]) {
+    const res = await send(flow.path + suffix, flow.cookie);
+    assert.equal(res.status, 400);
+    assert.match(res.headers.get("set-cookie"), /Max-Age=0/);
+    assert.ok(!(await res.text()).includes(code));
+  }
+  assert.equal((await send(flow.path)).status, 400);
+  assert.equal((await send(flow.path, flow.cookie, { method:"HEAD" })).status, 405);
+  assert.equal(calls.length, 0);
+});
+
+test("foreign token cannot create a session or access user data", async () => {
+  const {send,calls} = harness({[issuer + "/oauth/userinfo"]: () => Response.json({...user,client_id:"file-transfer"})});
+  const flow = await login(send);
+  const res = await send(flow.path, flow.cookie);
+  assert.equal(res.status, 401);
+  assert.ok(!res.headers.get("set-cookie").includes(session));
+  const home = await send("/", session);
+  assert.match(home.headers.get("set-cookie"), /Max-Age=0/);
+  assert.match(await home.text(), /登录已过期/);
+  assert.ok(!calls.some(c => c.url.includes("api/auth/usage")));
+});
+
+test("profile and usage are private and escaped, and no email or token enters the document", async () => {
+  const {send,calls} = harness();
+  const res = await send("/", session);
+  const html = await res.text();
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("cache-control"), /no-store/);
+  assert.match(res.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.match(html, /my-id/);
+  assert.match(html, /已备份/);
+  assert.ok(html.includes(issuer + "/security"));
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /<script>|internal@example/);
+  assert.ok(!html.includes(token));
+  assert.match(html, /2 KiB/);
+  assert.match(html, /1 MiB/);
+  assert.match(html, /0 次/);
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.headers.authorization, "Bearer " + token);
+    assert.equal(call.redirect, "manual");
+  }
+});
+
+test("usage never blocks account access if FILE is down or scope is missing", async () => {
+  for (const scope of ["profile", "profile usage:read"]) {
+    const {send,calls} = harness({
+      [issuer + "/oauth/userinfo"]: () => Response.json({...user,scope}),
+      "https://file.thanejoss.com/api/auth/usage": () => new Response(null, {status:503}),
+    });
+    const res = await send("/", session);
+    const html = await res.text();
+    assert.match(html, /my-id/);
+    assert.match(html, /暂时无法获取文件用量/);
+    assert.equal(calls.length, scope === "profile" ? 1 : 2);
+  }
+});
+
+test("logout and profile changes require same-origin POST", async () => {
+  const {send,post,calls} = harness();
+  for (const path of ["/logout", "/profile"]) {
+    assert.equal((await send(path, session)).status, 405);
+    assert.equal((await post(path,"name=Bob", "https://file.thanejoss.com")).status, 403);
+    assert.equal((await post(path,"name=Bob", "")).status, 403);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("nickname edits validate Unicode, reject oversized, duplicate and empty input, and submit JSON", async () => {
+  const {post,calls} = harness();
+  for (const value of ["name=", "name=Bob&name=A", "name=%00", "name=" + "中".repeat(81), "name=" + "a".repeat(2100)]) {
+    assert.equal((await post("/profile",value)).status, 400);
+  }
+  const name = "🌌".repeat(80);
+  assert.equal((await post("/profile", new URLSearchParams({name:" " + name + " "}).toString())).status, 303);
+  const edits = calls.filter(c => c.url === issuer + "/oauth/profile");
+  assert.equal(edits.length, 1);
+  assert.deepEqual(JSON.parse(edits[0].body), {name});
+  assert.equal(edits[0].headers.authorization, "Bearer " + token);
+});
+
+test("logout revokes the SSO session, clears local cookies, and reports a revoke failure", async () => {
+  const {post,calls} = harness();
+  const done = await post("/logout", "");
+  assert.equal(done.status, 303);
+  assert.equal(done.headers.get("location"), "/");
+  assert.match(done.headers.get("set-cookie"), /__Host-account_session=; Max-Age=0/);
+  assert.equal(calls[0].url, issuer + "/oauth/revoke");
+  assert.equal(calls[0].body, "token=" + token);
+  const offline = harness({[issuer + "/oauth/revoke"]: () => new Response(null, {status:503})});
+  const failed = await offline.post("/logout","");
+  assert.equal(failed.status, 503);
+  assert.match(await failed.text(), /未能退出登录/);
+});
