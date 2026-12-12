@@ -304,6 +304,8 @@ test("recharge forms encrypt, replace and remove a single key, and show only the
   const initial = await read();
   assert.match(initial, /data-state="missing"/);
   assert.match(initial, /保存密钥不会购买额度/);
+  assert.match(initial, /请先填写你自己的 OpenAI 项目密钥/);
+  assert.match(initial, /平台不提供共享密钥/);
   assert.match(initial, /type="password" name="apiKey"/);
   assert.doesNotMatch(initial, /<script|value="remove"|value="reactivate"/);
   const submitted = fields(initial, "save", " " + mockKey + " ");

@@ -68,7 +68,7 @@ export async function reactivateKey(env, userId, expectedVersion) {
 
 // Reserve before calling the provider. A second tab cannot spend from a key
 // while the first request is waiting for a quota decision. A crash expires the lease.
-export async function withDefaultKey(env, userId, send) {
+export async function withPersonalKey(env, userId, send) {
   const lease = crypto.randomUUID();
   const row = await env.VAULT.prepare(`UPDATE openai_keys SET lease_id=?, lease_until=unixepoch()+90
     WHERE user_id=? AND state='active' AND lease_until<=unixepoch() RETURNING version, iv, ciphertext`)

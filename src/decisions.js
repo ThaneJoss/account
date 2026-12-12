@@ -1,8 +1,8 @@
-import { withDefaultKey } from "./vault.js";
+import { keyStatus, withPersonalKey } from "./vault.js";
 
 const failures = {
   login_required: [401, "请重新登录。"],
-  key_missing: [409, "请在账户中心添加密钥。"],
+  key_missing: [409, "请在账户中心充值并填写自己的 OpenAI API 密钥。"],
   key_exhausted: [402, "密钥额度已用尽。"],
   key_invalid: [422, "密钥无效。"],
   key_blocked: [403, "密钥无法访问分析服务。"],
@@ -98,11 +98,18 @@ async function analyze(send, key, payload) {
 }
 
 export async function decisions(request, env, send = fetch) {
-  if (request.method !== "POST" || request.url !== "https://account.thanejoss.com/internal/logicmap/decisions" ||
-      request.headers.get("content-type") !== "application/json") return failure("invalid_request");
+  const statusOnly = request.method === "GET" && request.url === "https://account.thanejoss.com/internal/logicmap/key-status";
+  const analyzeBatch = request.method === "POST" && request.url === "https://account.thanejoss.com/internal/logicmap/decisions" &&
+    request.headers.get("content-type") === "application/json";
+  if (!statusOnly && !analyzeBatch) return failure("invalid_request");
   try {
     const userId = await subject(env, request.headers.get("authorization"));
     if (!userId) return failure("login_required");
+    if (statusOnly) {
+      // This is a UI hint only. Every paid call still requires this subject's active key.
+      const { state } = await keyStatus(env, userId);
+      return Response.json({ state }, { headers });
+    }
     let payload;
     try {
       const text = await request.text();
@@ -112,7 +119,7 @@ export async function decisions(request, env, send = fetch) {
       return failure("invalid_request");
     }
     if (!payload) return failure("invalid_request");
-    const result = await withDefaultKey(env, userId, key => analyze(send, key, payload));
+    const result = await withPersonalKey(env, userId, key => analyze(send, key, payload));
     return result.code ? failure(result.code) : Response.json(result, { headers });
   } catch {
     return failure("upstream_error");

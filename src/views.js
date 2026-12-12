@@ -186,8 +186,8 @@ function fileUsage(usage) {
 }
 
 const apiStates = {
-  missing: ["未设置", "保存一把项目密钥后，LogicMap 会默认用它分析论文。"],
-  active: ["已启用", "LogicMap 默认使用这把密钥。保存时不会向 OpenAI 发起测试请求。"],
+  missing: ["未设置", "使用 LogicMap 发起新分析前，请先填写你自己的 OpenAI 项目密钥。每位用户都需要单独设置。"],
+  active: ["已启用", "新分析只使用你保存的这把密钥。保存时不会向 OpenAI 发起测试请求。"],
   exhausted: ["额度已用尽", "已暂停使用这把密钥，不会自动重试。请先到 OpenAI 补充额度，再手动重新启用，或换用其他密钥。"],
   blocked: ["访问受限", "使用已暂停。请先检查 OpenAI 项目权限和访问限制，问题解决后再手动重新启用。"],
   invalid: ["密钥无效", "已暂停使用这把密钥。请在 OpenAI 创建新的项目密钥并替换。"],
@@ -234,7 +234,7 @@ export function recharge(user, api, proofs) {
     </div>
     <div class="charge-grid">
       <section class="panel">
-        <h2>LogicMap 默认密钥</h2>
+        <h2>LogicMap 个人密钥</h2>
         <p class="owner">当前账户 · <bdi>${escape(user.name)}</bdi></p>
         <div class="key-status">${apiBadge(api)}</div>
         <p>${apiStates[state][1]}</p>
@@ -243,7 +243,7 @@ export function recharge(user, api, proofs) {
       </section>
       <section class="panel billing">
         <h2>OpenAI 官方入口</h2>
-        <p>请使用专为 LogicMap 创建的项目密钥。如需充值，请前往 OpenAI 官方账单页面。</p>
+        <p>平台不提供共享密钥。建议为 LogicMap 单独创建项目密钥。如需充值，请前往 OpenAI 官方账单页面。</p>
         <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">创建或管理密钥 ${icon("open")}</a>
         <a href="https://platform.openai.com/settings/organization/billing/overview" target="_blank" rel="noopener noreferrer">账单与充值 ${icon("open")}</a>
         <a href="https://platform.openai.com/usage" target="_blank" rel="noopener noreferrer">查看 API 用量 ${icon("open")}</a>
@@ -260,7 +260,7 @@ export function dashboard(user, { file, paper, api }, error) {
     <div>
       <h2>OpenAI API</h2>
       <div class="key-status">${apiBadge(api)}</div>
-      <small>LogicMap 默认密钥</small>
+      <small>${api?.state === "missing" ? "分析前，请先充值并填写自己的密钥" : "LogicMap 个人密钥"}</small>
     </div>
     <a href="/recharge" class="primary">${icon("plus")}充值</a>
   </section>

@@ -166,3 +166,33 @@ test("network failure releases the lease and cross-account ciphertext never decr
   assert.equal((await run()).code, "upstream_error");
   assert.equal(calls.length, 2);
 });
+
+test("each user starts without a key and the status check never authorizes a paid call", async t => {
+  const { env, profile, calls, run, status } = harness(t);
+  const endpoint = "https://account.thanejoss.com/internal/logicmap/key-status";
+  const check = () => new Request(endpoint, { headers: { authorization: "Bearer " + token } });
+  async function verifyState(state) {
+    const response = await decisions(check(), env, () => calls.push("unexpected provider request"));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { state });
+  }
+  assert.equal((await worker.fetch(check(), env)).status, 404);
+  assert.equal((await decisions(new Request(endpoint), env)).status, 401);
+  assert.equal((await decisions(new Request(endpoint + "?user_id=alice"), env)).status, 400);
+  profile.client_id = "account";
+  assert.equal((await decisions(check(), env)).status, 401);
+  profile.client_id = "logicmap";
+  await verifyState("missing");
+  assert.equal((await run()).code, "key_missing");
+  await saveKey(env, "alice", key, "");
+  await verifyState("active");
+  profile.sub = "bob";
+  await verifyState("missing");
+  assert.equal((await run()).code, "key_missing");
+  profile.sub = "alice";
+  await removeKey(env, "alice", (await status()).version);
+  assert.equal((await run()).code, "key_missing");
+  await verifyState("missing");
+  assert.equal(calls.length, 0);
+});
