@@ -22,6 +22,12 @@ const usage = {
     { service: "durable", unit: "requests", usage: 10, quota: 0 },
   ],
 };
+const paperUrl = "https://paper.thanejoss.com/api/auth/usage";
+const fileUrl = "https://file.thanejoss.com/api/auth/usage";
+const paper = {
+  period: usage.period, imports: 45, documents: 26, analyzedBatches: 1234,
+  title: "Sensitive document title", author: "Private author",
+};
 
 function harness(overrides = {}) {
   const calls = [];
@@ -40,7 +46,8 @@ function harness(overrides = {}) {
       [issuer + "/oauth/profile"]: () => Response.json({name:"Bob"}),
       [issuer + "/oauth/revoke"]: () => new Response(null),
     }),
-    FILE: binding({"https://file.thanejoss.com/api/auth/usage": () => Response.json(usage)}),
+    FILE: binding({[fileUrl]: () => Response.json(usage)}),
+    LOGICMAP: binding({[paperUrl]: () => Response.json(paper)}),
   };
   function send(path, cookie = "", init = {}) {
     return worker.fetch(new Request(site + path, { ...init, headers: {cookie, ...init.headers} }), env);
@@ -145,24 +152,63 @@ test("profile and usage are private and escaped, and no email or token enters th
   assert.match(html, /2 KiB/);
   assert.match(html, /1 MiB/);
   assert.match(html, /0 次/);
-  assert.equal(calls.length, 2);
+  assert.match(html, /LogicMap 论文工作台/);
+  assert.ok(html.includes('href="https://paper.thanejoss.com/api/auth/login"'));
+  assert.match(html, /导入次数<\/span><strong>45</);
+  assert.match(html, /论文篇数<\/span><strong>26</);
+  assert.match(html, /分析批次<\/span><strong>1,234</);
+  assert.doesNotMatch(html, /Sensitive document title|Private author/);
+  assert.deepEqual(calls.map(c => c.url), [issuer + "/oauth/userinfo", fileUrl, paperUrl]);
   for (const call of calls) {
     assert.equal(call.headers.authorization, "Bearer " + token);
     assert.equal(call.redirect, "manual");
   }
 });
 
-test("usage never blocks account access if FILE is down or scope is missing", async () => {
+test("both usage requests start before either responds", async () => {
+  const pendingFile = Promise.withResolvers();
+  const pendingPaper = Promise.withResolvers();
+  const {send, calls} = harness({
+    [fileUrl]: () => pendingFile.promise,
+    [paperUrl]: () => pendingPaper.promise,
+  });
+  const home = send("/", session);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.map(c => c.url), [issuer + "/oauth/userinfo", fileUrl, paperUrl]);
+  pendingFile.resolve(Response.json(usage));
+  pendingPaper.resolve(Response.json(paper));
+  assert.equal((await home).status, 200);
+});
+
+test("a LogicMap error or malformed counts leave file usage and the workbench link available", async () => {
+  for (const fail of [
+    () => new Response(null, {status:503}),
+    () => { throw new Error("unavailable"); },
+    () => Response.json({...paper, imports: -1}),
+    () => Response.json({...paper, documents: "private"}),
+    () => Response.json({...paper, period: {}}),
+  ]) {
+    const {send} = harness({[paperUrl]:fail});
+    const html = await (await send("/", session)).text();
+    assert.match(html, /2 KiB/);
+    assert.match(html, /暂时无法获取 LogicMap 用量/);
+    assert.ok(html.includes('href="https://paper.thanejoss.com/api/auth/login"'));
+    assert.doesNotMatch(html, /分析批次/);
+  }
+});
+
+test("file service failure leaves LogicMap visible, missing scope skips both services", async () => {
   for (const scope of ["profile", "profile usage:read"]) {
     const {send,calls} = harness({
       [issuer + "/oauth/userinfo"]: () => Response.json({...user,scope}),
-      "https://file.thanejoss.com/api/auth/usage": () => new Response(null, {status:503}),
+      [fileUrl]: () => new Response(null, {status:503}),
     });
     const res = await send("/", session);
     const html = await res.text();
     assert.match(html, /my-id/);
     assert.match(html, /暂时无法获取文件用量/);
-    assert.equal(calls.length, scope === "profile" ? 1 : 2);
+    assert.equal(html.includes("分析批次"), scope !== "profile");
+    assert.equal(calls.length, scope === "profile" ? 1 : 3);
   }
 });
 

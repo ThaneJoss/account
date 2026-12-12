@@ -12,7 +12,6 @@ const icons = {
   open: '<path d="M7 17 17 7M7 7h10v10"/>',
   arrow: '<path d="M3 12h17m-7-7 7 7-7 7"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
-  files: '<path d="M3 7h7l3-3h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm0 3h18"/>',
   refresh: '<path d="M20 5v5h-5M4 19v-5h5M4 9a8 8 0 0 1 15-1l1 2M4 14l1 2a8 8 0 0 0 15-1"/>',
 };
 
@@ -55,7 +54,7 @@ export function entry(notice = "") {
     <div>
       <span class="eyebrow">THANEJOSS ACCOUNT</span>
       <h1>账户中心</h1>
-      <p>查看个人资料和文件中转站用量，管理你的通行密钥。</p>
+      <p>管理个人资料和通行密钥，查看文件中转站和 LogicMap 的本月用量。</p>
       ${notice ? `<p class="warn" role="status">${escape(notice)}</p>` : ""}
       <a href="/login" class="primary">${icon("key")} 使用通行密钥登录 ${icon("arrow")}</a>
       <small>首次使用？在登录页创建账户即可。</small>
@@ -155,10 +154,24 @@ function amount(value, unit) {
   return value.toLocaleString("zh-CN", { maximumFractionDigits: 2 }) + " " + units[i];
 }
 
-function usageBody(usage) {
+function period({ start, end }) {
+  return `<p class="period">本月 · ${date(start)} 至 ${date(end, true)} UTC</p>`;
+}
+
+function paperUsage(usage) {
+  if (!usage) return '<p class="hint">暂时无法获取 LogicMap 用量，请稍后刷新。</p>';
+  return `${period(usage.period)}
+    <div class="metrics paper">
+      <div><span>导入次数</span><strong>${usage.imports.toLocaleString("zh-CN")}</strong></div>
+      <div><span>论文篇数</span><strong>${usage.documents.toLocaleString("zh-CN")}</strong></div>
+      <div><span>分析批次</span><strong>${usage.analyzedBatches.toLocaleString("zh-CN")}</strong></div>
+    </div>`;
+}
+
+function fileUsage(usage) {
   if (!usage) return '<p class="hint">暂时无法获取文件用量，请稍后刷新。</p>';
   const lines = usage.summary.filter(row => channels.has(row?.service));
-  return `<p class="period">${date(usage.period.start)} 至 ${date(usage.period.end, true)} UTC</p>
+  return `${period(usage.period)}
     <div class="metrics">
       <div><span>文件流量</span><strong>${amount(usage.totals.bytes, "bytes")}</strong></div>
       <div><span>取件码请求</span><strong>${amount(usage.totals.requests, "requests")}</strong></div>
@@ -172,15 +185,25 @@ function usageBody(usage) {
     </table>`;
 }
 
-export function dashboard(user, usage, error) {
+export function dashboard(user, { file, paper }, error) {
   return layout("账户总览", `<div class="heading">
     <h1>账户总览</h1><a href="/" class="refresh">${icon("refresh")} 刷新</a>
   </div>
   <div class="grid">
     <div class="column">${profile(user, error)}${keys(user.passkeys)}</div>
-    <section class="panel usage">
-      <div class="top"><h2>本月用量</h2><a href="https://file.thanejoss.com/">${icon("files")}文件中转站 ${icon("open")}</a></div>
-      ${usageBody(usage)}
-    </section>
+    <div class="column services">
+      <section class="panel usage">
+        <div class="top"><h2>LogicMap 论文工作台</h2>
+          <a href="https://paper.thanejoss.com/api/auth/login" aria-label="进入 LogicMap 论文工作台">进入 ${icon("open")}</a>
+        </div>
+        ${paperUsage(paper)}
+      </section>
+      <section class="panel usage">
+        <div class="top"><h2>文件中转站</h2>
+          <a href="https://file.thanejoss.com/" aria-label="进入文件中转站">进入 ${icon("open")}</a>
+        </div>
+        ${fileUsage(file)}
+      </section>
+    </div>
   </div>`, true);
 }

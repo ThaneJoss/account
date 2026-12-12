@@ -119,19 +119,31 @@ async function getIdentity(env, token) {
   return user;
 }
 
-async function getUsage(env, token) {
+function fileSummary(usage) {
+  if (Array.isArray(usage.summary) && Number.isFinite(usage.totals?.bytes) &&
+      Number.isFinite(usage.totals.requests)) return usage;
+  return null;
+}
+
+function paperSummary({ period, imports, documents, analyzedBatches }) {
+  if (![imports, documents, analyzedBatches].every(n => Number.isSafeInteger(n) && n >= 0)) return null;
+  return { period, imports, documents, analyzedBatches };
+}
+
+async function getUsage(binding, url, token, summarize) {
   try {
-    const response = await env.FILE.fetch("https://file.thanejoss.com/api/auth/usage", {
+    const response = await binding.fetch(url, {
       headers: { authorization: "Bearer " + token }, redirect: "manual", signal: AbortSignal.timeout(4500),
     });
     if (!response.ok) return null;
     const usage = await response.json();
-    if (Array.isArray(usage?.summary) && Number.isFinite(usage.totals?.bytes) &&
-        Number.isFinite(usage.totals.requests) && usage.period?.start && usage.period?.end) return usage;
+    const { start, end } = usage?.period || {};
+    if (typeof start !== "string" || typeof end !== "string" || !(Date.parse(start) <= Date.parse(end))) return null;
+    return summarize(usage);
   } catch {
-    // Account information is still useful while file-transfer is unavailable.
+    // A failed binding must not hide the other service or the user's profile.
+    return null;
   }
-  return null;
 }
 
 async function logout(env, token) {
@@ -194,8 +206,11 @@ async function overview(request, env, token, edit) {
       error = typeof rejected?.error === "string" ? rejected.error : "无法更新昵称，请重试。";
     }
   }
-  const usage = user.scope.split(" ").includes("usage:read") ? await getUsage(env, token) : null;
-  return reply(dashboard(user, usage, error), error ? 400 : 200, [], { "referrer-policy": "same-origin" });
+  const [file, paper] = user.scope.split(" ").includes("usage:read") ? await Promise.all([
+    getUsage(env.FILE, "https://file.thanejoss.com/api/auth/usage", token, fileSummary),
+    getUsage(env.LOGICMAP, "https://paper.thanejoss.com/api/auth/usage", token, paperSummary),
+  ]) : [null, null];
+  return reply(dashboard(user, { file, paper }, error), error ? 400 : 200, [], { "referrer-policy": "same-origin" });
 }
 
 async function handle(request, env) {

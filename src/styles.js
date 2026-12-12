@@ -75,10 +75,11 @@ li strong { font-weight: 600; }
 .hint { font-size: 14px; padding: 12px 14px; border-radius: 10px; background: #f6f8fc; }
 .add { border: 1px solid #bcd1f6; font-size: 14px; border-radius: 11px; min-height: 44px; width: 100%; margin-top: 8px; }
 .add:hover { background: var(--wash); }
-.top a { gap: 5px; min-height: 38px; font-size: 14px; }
+.top a { gap: 5px; min-height: 38px; font-size: 14px; flex: none; }
 .period { margin-top: 3px; font-size: 13px; }
 .usage .hint { margin-top: 20px; }
 .metrics { display: grid; grid-template-columns: 1fr 1fr; margin: 23px 0; background: var(--wash); padding: 21px 0; border-radius: 14px; }
+.metrics.paper { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 0; }
 .metrics div { padding-inline: clamp(16px, 2.3vw, 28px); }
 .metrics div + div { border-left: 1px solid #d2dff8; }
 .metrics span { display: block; color: var(--muted); font-size: 14px; }
@@ -92,14 +93,14 @@ tbody tr { border-top: 1px solid var(--line); }
 tbody tr:last-child > * { padding-bottom: 2px; }
 @media (max-width: 820px) {
   .grid { grid-template-columns: minmax(0, 1fr); }
-  .column { grid-template-columns: repeat(2,minmax(0, 1fr)); }
+  .column:not(.services) { grid-template-columns: repeat(2,minmax(0, 1fr)); }
   .welcome { grid-template-columns: 1fr; text-align: center; gap: 8px; }
   .illustration { grid-row: 1; margin: auto; width: min(60%, 270px); }
   .welcome p { margin-inline: auto; }
   .intro { padding-block: 32px 48px; }
 }
 @media (max-width: 680px) {
-  .column { grid-template-columns: minmax(0, 1fr); }
+  .column:not(.services) { grid-template-columns: minmax(0, 1fr); }
   .welcome p { font-size: 16px; }
 }
 @media (max-width: 540px) {
@@ -109,10 +110,12 @@ tbody tr:last-child > * { padding-bottom: 2px; }
   .logo svg { width: 30px; height: auto; }
   h1 { font-size: 26px; }
   .heading { margin-bottom: 14px; }
-  .top a svg:first-child { display: none; }
+  .top h2 { font-size: 17px; }
   .metrics { padding: 16px 0; margin: 18px 0; }
   .metrics strong { font-size: clamp(18px, 5.1vw, 24px); }
   .metrics div { padding-inline: 12px; }
+  .paper div { padding-inline: 8px; text-align: center; }
+  .paper span { font-size: 13px; }
   th,td { padding-left: 6px; font-size: 13px; }
   .period,li small { font-size: 12px; }
   .panel { padding: 18px; }

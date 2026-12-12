@@ -14,7 +14,8 @@ export default defineConfig({
     },
     env: {
       LOGIN: bindings.worker({ worker: "login" }),
-      FILE: bindings.worker({ worker: "file-transfer" })
+      FILE: bindings.worker({ worker: "file-transfer" }),
+      LOGICMAP: bindings.worker({ worker: "logicmap" })
     }
   }
 });
